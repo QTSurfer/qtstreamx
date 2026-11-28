@@ -153,6 +153,30 @@ public class BybitStreamClient implements StreamClient {
     private ScheduledFuture<?> pingTask;
     private ScheduledFuture<?> fundingReseedTask;
 
+    /**
+     * At most one funding record per instrument per exchange-second (see {@link #buildFundingRate}).
+     * Bybit pushes a linear tickers delta up to every 100 ms and every delta used to become a funding
+     * record carrying the last known rate: on 2026-11-27 15:00Z 99.45 % of 207 421 records in a minute
+     * repeated the previous one of the same instrument (3 457 per second over 907 instruments), enough
+     * to overflow the ingest queue of the {@code bybit} stream on a 4-core node. Binance already
+     * delivers one funding record per second per instrument. {@code 0} turns the limit off.
+     */
+    static final long DEFAULT_FUNDING_MIN_INTERVAL_MS = 1000;
+    /** Environment variable that overrides the interval in milliseconds ({@code 0} = every delta). */
+    static final String FUNDING_MIN_INTERVAL_ENV = "QTSTREAMX_BYBIT_FUNDING_MIN_INTERVAL_MS";
+    private final long fundingMinIntervalMs;
+
+    /** The configured interval: the default when the value is absent, not a number, or negative. */
+    static long resolveFundingMinIntervalMs(String raw) {
+        if (raw == null || raw.isBlank()) return DEFAULT_FUNDING_MIN_INTERVAL_MS;
+        try {
+            long v = Long.parseLong(raw.trim());
+            return v >= 0 ? v : DEFAULT_FUNDING_MIN_INTERVAL_MS;
+        } catch (NumberFormatException e) {
+            return DEFAULT_FUNDING_MIN_INTERVAL_MS;
+        }
+    }
+
     public BybitStreamClient(StreamClientConfig config, Category category) {
         this(config, category, null);
     }
@@ -171,6 +195,19 @@ public class BybitStreamClient implements StreamClient {
             Supplier<String> linearTickersFetcher,
             Duration liveCoalesce,
             Duration liveFrameGap) {
+        this(config, category, linearTickersFetcher, liveCoalesce, liveFrameGap,
+                resolveFundingMinIntervalMs(System.getenv(FUNDING_MIN_INTERVAL_ENV)));
+    }
+
+    /** Test seam: also the minimum interval between two funding records of one instrument. */
+    BybitStreamClient(
+            StreamClientConfig config,
+            Category category,
+            Supplier<String> linearTickersFetcher,
+            Duration liveCoalesce,
+            Duration liveFrameGap,
+            long fundingMinIntervalMs) {
+        this.fundingMinIntervalMs = fundingMinIntervalMs;
         this.config = config;
         this.category = category;
         this.linearTickersFetcher =
@@ -482,6 +519,24 @@ public class BybitStreamClient implements StreamClient {
         java.math.BigDecimal markFromMsg = BybitAdapters.optDecimal(data, "markPrice");
         if (markFromMsg != null) cache.markPrice = markFromMsg;
         if (cache.rate == null) return null;
+        if (fundingMinIntervalMs > 0) {
+            // One record per instrument per interval, bucketed on the EXCHANGE timestamp, not on this
+            // machine's clock: the two replicas of a node and the three nodes all receive the same
+            // deltas, keep the same first one of each bucket, and so still produce identical records
+            // (same subject and timestamp) for the union of sources to deduplicate. A change of the
+            // rate or of the next funding time always passes, because it is the only thing that
+            // carries information; the mark price alone does not count (it moves on every delta and
+            // is not stored).
+            long ts = tsMs > 0 ? tsMs : System.currentTimeMillis();
+            long bucket = Math.floorDiv(ts, fundingMinIntervalMs);
+            java.math.BigDecimal last = cache.lastEmitRate;
+            boolean changed = last == null || cache.rate.compareTo(last) != 0
+                    || cache.nextFundingMs != cache.lastEmitNextMs;
+            if (!changed && bucket == cache.lastEmitBucket) return null;
+            cache.lastEmitBucket = bucket;
+            cache.lastEmitRate = cache.rate;
+            cache.lastEmitNextMs = cache.nextFundingMs;
+        }
         return new FundingRate(
                 fsub.instrument(),
                 cache.rate,
@@ -765,5 +820,9 @@ public class BybitStreamClient implements StreamClient {
         volatile BigDecimal rate;
         volatile BigDecimal markPrice;
         volatile long nextFundingMs;
+        // what the last emitted record carried and the bucket it was emitted in (the funding cap)
+        volatile BigDecimal lastEmitRate;
+        volatile long lastEmitNextMs;
+        volatile long lastEmitBucket = Long.MIN_VALUE;
     }
 }

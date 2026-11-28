@@ -6,6 +6,20 @@ All notable public QTStreamX changes are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.0-rc.8] — 2026-11-28
+
+### Changed
+
+- `BybitStreamClient` emits at most one funding record per instrument per exchange second. Bybit pushes a
+  linear `tickers` delta up to every 100 ms and every delta used to become a funding record carrying the last
+  known rate, so a minute at the US open held 207 421 records for 907 instruments, 99.45 % of them identical
+  to the previous record of the same instrument. The second is taken from the exchange timestamp of the
+  message, not from the local clock, so every replica and every node keeps the same record of each second. A
+  change of the funding rate or of the next funding time always goes out, even inside a second already
+  emitted; the mark price alone does not count. The environment variable
+  `QTSTREAMX_BYBIT_FUNDING_MIN_INTERVAL_MS` overrides the interval in milliseconds, and `0` restores one
+  record per delta.
+
 ## [0.1.0-rc.7] — 2026-11-25
 
 ### Fixed
