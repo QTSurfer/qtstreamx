@@ -16,6 +16,7 @@ import java.util.concurrent.CompletionStage;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
@@ -172,6 +173,9 @@ public final class LinkManager implements AutoCloseable {
   private final ScheduledExecutorService scheduler;
   private final List<Link> links = new ArrayList<>();
   private final AtomicInteger linkId = new AtomicInteger();
+
+  /** Serializes the application of two refresh diffs, so one never retires a link another is filling. */
+  private final Object reconcileLock = new Object();
   private final java.util.concurrent.atomic.AtomicLong messagesReceived =
       new java.util.concurrent.atomic.AtomicLong();
   /** Epoch-µs event timestamp of the most recent message received; 0 until the first. */
@@ -181,9 +185,11 @@ public final class LinkManager implements AutoCloseable {
   private Consumer<Ticker> tickerSink = t -> {};
   private Consumer<Kline> klineSink = k -> {};
   private Consumer<FundingRate> fundingSink = f -> {};
+  private ScheduledFuture<?> discoveryRetryTask;
   private ScheduledFuture<?> refreshTask;
   private ScheduledFuture<?> silenceWatchdogTask;
   private volatile boolean started;
+  private volatile boolean closed;
 
   public LinkManager(Configuration cfg, InstrumentsCache cache) {
     this(cfg, cache, Executors.newScheduledThreadPool(2, r -> {
@@ -303,68 +309,118 @@ public final class LinkManager implements AutoCloseable {
   }
 
   /**
-   * Discover instruments, partition into links, connect with jitter, and schedule
-   * periodic refresh.
+   * Discover instruments, partition into links, connect with jitter, and schedule periodic refresh.
+   *
+   * <p>The returned stage completes after the first discovery attempt and does not fail with it. An
+   * attempt that fails, or that lists nothing, is repeated with backoff until one yields instruments
+   * or the manager is closed: the periodic refresh only begins once there is a pool to refresh.
    */
   public CompletionStage<Void> start() {
     if (started) {
       return CompletableFuture.completedFuture(null);
     }
     started = true;
-    return instrumentsCache
-        .refresh()
-        .thenAccept(
-            instruments -> {
-              List<Set<Instrument>> buckets = partitioner.partition(instruments);
-              log.info(
-                  "{}: partitioned {} instruments across {} links",
-                  cfg.exchangeKey(),
-                  instruments.size(),
-                  buckets.size());
+    return discover(0);
+  }
 
-              long jitterMs = cfg.interLinkStartupJitter().toMillis();
-              for (int i = 0; i < buckets.size(); i++) {
-                Set<Instrument> bucket = buckets.get(i);
-                Link link = buildLink(bucket);
-                synchronized (links) {
-                  links.add(link);
-                }
-                // The bucket map, once, at startup. Which instruments share a link is otherwise
-                // knowable only by reading the partitioner's shuffle by hand, and it is the first
-                // thing needed when one link misbehaves and its instruments go missing.
-                log.info(
-                    "{}: link {} owns {} instruments: [{}]",
+  private CompletionStage<Void> discover(int attempt) {
+    return requestInstruments()
+        .<Void>handle(
+            (instruments, err) -> {
+              if (err != null) {
+                log.error("{}: discovery attempt {} failed", cfg.exchangeKey(), attempt + 1, err);
+                retryDiscovery(attempt);
+              } else if (instruments.isEmpty()) {
+                log.warn(
+                    "{}: discovery attempt {} listed no instruments",
                     cfg.exchangeKey(),
-                    link.id(),
-                    bucket.size(),
-                    Link.renderInstruments(bucket));
-                long delayMs = (long) i * jitterMs;
-                scheduler.schedule(
-                    () -> connectLink(link, bucket), delayMs, TimeUnit.MILLISECONDS);
+                    attempt + 1);
+                retryDiscovery(attempt);
+              } else {
+                launch(instruments);
               }
-
-              refreshTask =
-                  scheduler.scheduleAtFixedRate(
-                      this::refreshAndReconcile,
-                      cfg.discoveryRefreshInterval().toMillis(),
-                      cfg.discoveryRefreshInterval().toMillis(),
-                      TimeUnit.MILLISECONDS);
-
-              Duration silenceThreshold = cfg.linkSilenceThreshold();
-              if (silenceThreshold != null && !silenceThreshold.isZero()) {
-                // Sample at a third of the threshold so a link is named within ~1.3x of going
-                // quiet rather than up to 2x.
-                long periodMs = Math.max(5_000L, silenceThreshold.toMillis() / 3);
-                silenceWatchdogTask =
-                    scheduler.scheduleAtFixedRate(
-                        this::checkSilentLinks, periodMs, periodMs, TimeUnit.MILLISECONDS);
-              }
+              return null;
             })
         .exceptionally(
             err -> {
               log.error("{}: start failed", cfg.exchangeKey(), err);
               return null;
             });
+  }
+
+  /** Ask the cache for the instruments, turning a throw into a failed stage. */
+  private CompletionStage<Set<Instrument>> requestInstruments() {
+    try {
+      return instrumentsCache.refresh();
+    } catch (RuntimeException e) {
+      return CompletableFuture.failedFuture(e);
+    }
+  }
+
+  private void retryDiscovery(int attempt) {
+    long delayMs =
+        Math.min(
+            Link.backoffMillis(attempt, ThreadLocalRandom.current().nextDouble()),
+            cfg.discoveryRefreshInterval().toMillis());
+    synchronized (links) {
+      if (closed) return;
+      log.info("{}: next discovery attempt in {}ms", cfg.exchangeKey(), delayMs);
+      discoveryRetryTask =
+          scheduler.schedule(
+              () -> {
+                discover(attempt + 1);
+              },
+              delayMs,
+              TimeUnit.MILLISECONDS);
+    }
+  }
+
+  /** Build the pool from the first usable discovery. Holds the lock so that close() cannot miss it. */
+  private void launch(Set<Instrument> instruments) {
+    synchronized (links) {
+      if (closed) return;
+      List<Set<Instrument>> buckets = partitioner.partition(instruments);
+      log.info(
+          "{}: partitioned {} instruments across {} links",
+          cfg.exchangeKey(),
+          instruments.size(),
+          buckets.size());
+
+      long jitterMs = cfg.interLinkStartupJitter().toMillis();
+      for (int i = 0; i < buckets.size(); i++) {
+        Set<Instrument> bucket = buckets.get(i);
+        Link link = buildLink(bucket);
+        links.add(link);
+        // The bucket map, once, at startup. Which instruments share a link is otherwise knowable
+        // only by reading the partitioner's shuffle by hand, and it is the first thing needed when
+        // one link misbehaves and its instruments go missing.
+        log.info(
+            "{}: link {} owns {} instruments: [{}]",
+            cfg.exchangeKey(),
+            link.id(),
+            bucket.size(),
+            Link.renderInstruments(bucket));
+        long delayMs = (long) i * jitterMs;
+        scheduler.schedule(() -> connectLink(link, bucket), delayMs, TimeUnit.MILLISECONDS);
+      }
+
+      refreshTask =
+          scheduler.scheduleAtFixedRate(
+              this::refreshAndReconcile,
+              cfg.discoveryRefreshInterval().toMillis(),
+              cfg.discoveryRefreshInterval().toMillis(),
+              TimeUnit.MILLISECONDS);
+
+      Duration silenceThreshold = cfg.linkSilenceThreshold();
+      if (silenceThreshold != null && !silenceThreshold.isZero()) {
+        // Sample at a third of the threshold so a link is named within ~1.3x of going quiet
+        // rather than up to 2x.
+        long periodMs = Math.max(5_000L, silenceThreshold.toMillis() / 3);
+        silenceWatchdogTask =
+            scheduler.scheduleAtFixedRate(
+                this::checkSilentLinks, periodMs, periodMs, TimeUnit.MILLISECONDS);
+      }
+    }
   }
 
   /**
@@ -535,11 +591,11 @@ public final class LinkManager implements AutoCloseable {
 
   @Override
   public void close() {
-    ScheduledFuture<?> w = silenceWatchdogTask;
-    if (w != null) w.cancel(false);
-    ScheduledFuture<?> r = refreshTask;
-    if (r != null) r.cancel(false);
     synchronized (links) {
+      closed = true;
+      if (discoveryRetryTask != null) discoveryRetryTask.cancel(false);
+      if (silenceWatchdogTask != null) silenceWatchdogTask.cancel(false);
+      if (refreshTask != null) refreshTask.cancel(false);
       for (Link l : links) l.close();
     }
     scheduler.shutdownNow();
@@ -613,55 +669,88 @@ public final class LinkManager implements AutoCloseable {
   }
 
   private void refreshAndReconcile() {
-    instrumentsCache
-        .refresh()
-        .thenAccept(
-            latest -> {
-              Set<Instrument> current = subscribedInstruments();
-              Set<Instrument> added = new HashSet<>(latest);
-              added.removeAll(current);
-              Set<Instrument> removed = new HashSet<>(current);
-              removed.removeAll(latest);
-              if (added.isEmpty() && removed.isEmpty()) return;
-
-              log.info(
-                  "{}: refresh diff — {} added, {} removed",
-                  cfg.exchangeKey(),
-                  added.size(),
-                  removed.size());
-
-              for (Instrument ins : added) {
-                int idx;
-                synchronized (links) {
-                  idx = partitioner.assign(links);
-                }
-                if (idx >= 0) {
-                  try {
-                    links.get(idx).addInstrument(ins);
-                  } catch (Exception e) {
-                    log.warn("{}: failed to add {}: {}", cfg.exchangeKey(), ins, e.getMessage());
-                  }
-                } else {
-                  // All links full — spawn a new link to hold the overflow.
-                  Set<Instrument> single = Set.of(ins);
-                  Link newLink = buildLink(single);
-                  synchronized (links) {
-                    links.add(newLink);
-                  }
-                  connectLink(newLink, single);
-                }
-              }
-
-              for (Instrument ins : removed) {
-                synchronized (links) {
-                  for (Link l : links) l.removeInstrument(ins);
-                }
-              }
-            })
+    requestInstruments()
+        .thenAccept(this::reconcile)
         .exceptionally(
             err -> {
               log.warn("{}: refresh failed: {}", cfg.exchangeKey(), err.getMessage());
               return null;
             });
+  }
+
+  private void reconcile(Set<Instrument> latest) {
+    synchronized (reconcileLock) {
+      if (closed) return;
+      Set<Instrument> current = subscribedInstruments();
+      if (latest.isEmpty() && !current.isEmpty()) {
+        // An exchange does not retire every instrument at once: this is a refresh that went wrong,
+        // and applying it would close every link of the pool.
+        log.warn(
+            "{}: refresh returned no instruments — keeping the {} subscribed",
+            cfg.exchangeKey(),
+            current.size());
+        return;
+      }
+      Set<Instrument> added = new HashSet<>(latest);
+      added.removeAll(current);
+      Set<Instrument> removed = new HashSet<>(current);
+      removed.removeAll(latest);
+      if (added.isEmpty() && removed.isEmpty()) return;
+
+      log.info(
+          "{}: refresh diff — {} added, {} removed",
+          cfg.exchangeKey(),
+          added.size(),
+          removed.size());
+
+      for (Instrument ins : added) {
+        Link target;
+        synchronized (links) {
+          int idx = partitioner.assign(links);
+          target = idx >= 0 ? links.get(idx) : null;
+        }
+        if (target != null) {
+          try {
+            target.addInstrument(ins);
+          } catch (Exception e) {
+            log.warn("{}: failed to add {}: {}", cfg.exchangeKey(), ins, e.getMessage());
+          }
+        } else {
+          // All links full — spawn a new link to hold the overflow.
+          Set<Instrument> single = Set.of(ins);
+          Link newLink = buildLink(single);
+          synchronized (links) {
+            if (closed) return;
+            links.add(newLink);
+          }
+          connectLink(newLink, single);
+        }
+      }
+
+      for (Instrument ins : removed) {
+        synchronized (links) {
+          for (Link l : links) l.removeInstrument(ins);
+        }
+      }
+
+      retireEmptyLinks();
+    }
+  }
+
+  /**
+   * Close and drop every link left without instruments. Such a link has nothing to subscribe, so
+   * its next reconnection or renewal would fail and be retried forever, and it would count as a
+   * link that is down.
+   */
+  private void retireEmptyLinks() {
+    List<Link> empty;
+    synchronized (links) {
+      empty = links.stream().filter(l -> l.subscribedCount() == 0).toList();
+      links.removeAll(empty);
+    }
+    for (Link l : empty) {
+      log.info("{}: link {} has no instruments left — closing it", cfg.exchangeKey(), l.id());
+      l.close();
+    }
   }
 }

@@ -125,6 +125,13 @@ public final class BybitInstrumentsCache implements InstrumentsCache {
                 .thenCompose(
                         body -> {
                             ParsedList parsed = parse(body, category);
+                            // A response without a list is a failed refresh: taken as a result it
+                            // would drop every instrument it should have listed.
+                            if (!parsed.hasList()) {
+                                throw new RuntimeException(
+                                        "Bybit instruments-info response without an instrument list: "
+                                                + abbreviate(body));
+                            }
                             acc.addAll(parsed.instruments());
                             fundingAcc.putAll(parsed.fundingIntervals());
                             String next = parsed.nextPageCursor();
@@ -199,8 +206,8 @@ public final class BybitInstrumentsCache implements InstrumentsCache {
             JsonNode result = root.path("result");
             JsonNode list = result.path("list");
             String nextPageCursor = result.path("nextPageCursor").asText("");
-            if (!list.isArray()) {
-                return new ParsedList(Set.of(), Map.of(), "");
+            if (root.path("retCode").asInt(0) != 0 || !list.isArray()) {
+                return new ParsedList(Set.of(), Map.of(), "", false);
             }
             Set<Instrument> instruments = new HashSet<>(list.size() * 2);
             Map<String, Integer> fundingMap = new HashMap<>();
@@ -227,12 +234,20 @@ public final class BybitInstrumentsCache implements InstrumentsCache {
                     }
                 }
             }
-            return new ParsedList(Set.copyOf(instruments), Map.copyOf(fundingMap), nextPageCursor);
+            return new ParsedList(
+                    Set.copyOf(instruments), Map.copyOf(fundingMap), nextPageCursor, true);
         } catch (Exception e) {
             throw new RuntimeException("Parsing Bybit instruments response: " + e.getMessage(), e);
         }
     }
 
+    private static String abbreviate(String body) {
+        return body.length() <= 200 ? body : body.substring(0, 200) + "…";
+    }
+
     record ParsedList(
-            Set<Instrument> instruments, Map<String, Integer> fundingIntervals, String nextPageCursor) {}
+            Set<Instrument> instruments,
+            Map<String, Integer> fundingIntervals,
+            String nextPageCursor,
+            boolean hasList) {}
 }

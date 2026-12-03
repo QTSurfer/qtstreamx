@@ -222,8 +222,10 @@ class LinkManagerReconnectAllTest {
     }
   }
 
+  static final class StubStreamClient extends StubStreamClientBase {}
+
   /** Minimal StreamClient double recording subscriptions and connect/close state. */
-  static final class StubStreamClient implements StreamClient {
+  static class StubStreamClientBase implements StreamClient {
     final java.util.Map<Instrument, Consumer<Ticker>> tickerSubscriptions = new ConcurrentHashMap<>();
     final java.util.Map<Instrument, Consumer<Kline>> klineSubscriptions = new ConcurrentHashMap<>();
     final java.util.Map<Instrument, Consumer<FundingRate>> fundingSubscriptions =

@@ -6,6 +6,23 @@ All notable public QTStreamX changes are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.0-rc.9] — 2026-12-03
+
+### Fixed
+
+- `LinkManager.start` repeats a first discovery that fails or lists nothing, with backoff, until one yields
+  instruments. A failure used to be logged and never retried, since only a successful discovery scheduled the
+  periodic refresh: that exchange market stayed uncaptured until a restart. The returned stage still
+  completes after the first attempt.
+- `LinkManager` closes and forgets a link that a refresh leaves without instruments. Such a link stayed in
+  the pool and, at its next renewal or disconnection, tried to connect with nothing subscribed, failed and
+  retried for as long as the process lived: no data was lost, but the link counted as down.
+- `LinkManager` ignores a refresh that returns no instruments while it holds some, for every exchange,
+  instead of removing them all.
+- `BybitInstrumentsCache.refresh` fails when a page answers with a non-zero `retCode` or without an
+  instrument list. It used to complete with whatever it had, none or only the earlier pages, and the manager
+  removed every instrument missing from it.
+
 ## [0.1.0-rc.8] — 2026-11-28
 
 ### Changed

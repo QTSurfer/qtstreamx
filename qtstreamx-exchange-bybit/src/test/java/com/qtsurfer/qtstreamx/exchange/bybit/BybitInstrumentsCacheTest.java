@@ -81,6 +81,72 @@ class BybitInstrumentsCacheTest {
     }
 
     @Test
+    void refreshWithoutAListFailsAndKeepsTheInstrumentsHeld() throws Exception {
+        String listed = loadFixture("bybit-instruments-spot.json");
+        for (String broken :
+                java.util.List.of(
+                        "{\"retCode\":10006,\"retMsg\":\"Too many visits\",\"result\":{}}",
+                        "{\"retCode\":10016,\"result\":{\"list\":[]}}",
+                        "{\"retCode\":0,\"result\":{}}")) {
+            java.util.concurrent.atomic.AtomicReference<String> body =
+                    new java.util.concurrent.atomic.AtomicReference<>(listed);
+            BybitInstrumentsCache cache =
+                    new BybitInstrumentsCache(
+                            Category.SPOT,
+                            cursor -> java.util.concurrent.CompletableFuture.completedFuture(body.get()));
+            Set<Instrument> held = cache.refresh().toCompletableFuture().get();
+
+            body.set(broken);
+
+            org.assertj.core.api.Assertions.assertThatThrownBy(
+                            () -> cache.refresh().toCompletableFuture().get())
+                    .hasMessageContaining("without an instrument list");
+            assertThat(cache.snapshot()).isEqualTo(held);
+        }
+    }
+
+    @Test
+    void aLaterPageWithoutAListFailsTheWholeRefresh() throws Exception {
+        String page1 =
+                "{\"result\":{\"nextPageCursor\":\"CUR1\",\"list\":[{\"status\":\"Trading\","
+                    + "\"baseCoin\":\"BTC\",\"quoteCoin\":\"USDT\",\"settleCoin\":\"USDT\","
+                    + "\"symbol\":\"BTCUSDT\"}]}}";
+        String lastPage = page1.replace("CUR1", "").replace("BTC", "ETH");
+        java.util.concurrent.atomic.AtomicReference<String> page2 =
+                new java.util.concurrent.atomic.AtomicReference<>(lastPage);
+        BybitInstrumentsCache cache =
+                new BybitInstrumentsCache(
+                        Category.LINEAR,
+                        cursor ->
+                                java.util.concurrent.CompletableFuture.completedFuture(
+                                        cursor == null ? page1 : page2.get()));
+        Set<Instrument> held = cache.refresh().toCompletableFuture().get();
+        assertThat(held).hasSize(2);
+
+        page2.set("{\"retCode\":10006,\"result\":{}}");
+
+        org.assertj.core.api.Assertions.assertThatThrownBy(
+                        () -> cache.refresh().toCompletableFuture().get())
+                .hasMessageContaining("without an instrument list");
+        assertThat(cache.snapshot()).isEqualTo(held);
+    }
+
+    @Test
+    void firstRefreshWithoutAListFailsAndLoadsNothing() {
+        BybitInstrumentsCache cache =
+                new BybitInstrumentsCache(
+                        Category.SPOT,
+                        cursor ->
+                                java.util.concurrent.CompletableFuture.completedFuture(
+                                        "{\"retCode\":10006,\"result\":{}}"));
+
+        org.assertj.core.api.Assertions.assertThatThrownBy(
+                        () -> cache.refresh().toCompletableFuture().get())
+                .hasMessageContaining("without an instrument list");
+        assertThat(cache.isLoaded()).isFalse();
+    }
+
+    @Test
     void emptyListParsesToEmptySet() {
         ParsedList parsed =
                 BybitInstrumentsCache.parse(

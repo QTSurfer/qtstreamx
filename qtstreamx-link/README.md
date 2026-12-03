@@ -77,12 +77,18 @@ that consumes a distinct exchange stream when configuring
 ## Discovery and refresh
 
 `start()` performs the first `InstrumentsCache.refresh()`, partitions the
-result, and schedules link creation with the configured startup jitter. Later
-refreshes are diffed against active subscriptions:
+result, and schedules link creation with the configured startup jitter. Its
+stage completes after that first attempt, successful or not. An attempt that
+fails or lists nothing is repeated with jittered backoff, never more than a
+minute apart nor further apart than the refresh interval, until one yields
+instruments or the manager is closed. Later refreshes are diffed against active
+subscriptions:
 
 - additions use spare capacity or create an overflow link;
-- removals unsubscribe from the owning link;
-- a failed refresh leaves the current subscriptions running.
+- removals unsubscribe from the owning link, and a link left without
+  instruments is closed;
+- a failed refresh, or one that lists nothing, leaves the current subscriptions
+  running.
 
 `InstrumentsCache` intentionally models a set of normalized CEX instruments.
 It does not retain chain, protocol, contract, token, or fee-tier identity and
