@@ -99,14 +99,27 @@ public class BybitStreamClient implements StreamClient {
     private final Duration liveFrameGap;
     /**
      * The subscribe frames sent on the current socket, as topic lists. Bybit rejects a WHOLE frame
-     * when one of its topics is unknown ({@code {"success":false,"ret_msg":"error:handler not
-     * found,topic:tickers.X"}}) and says nothing more: the other nine topics of the frame just never
-     * stream. Keeping the frames lets a rejection be answered by re-sending the rest of that frame.
+     * when one of its topics is unknown and says nothing more: the other nine topics of the frame just
+     * never stream. Linear answers {@code "error:handler not found,topic:tickers.X"}, spot answers
+     * {@code "Invalid symbol :[tickers.X]"}; both name only the first one. Keeping the frames lets a
+     * rejection be answered by re-sending the rest of that frame.
      */
     private final List<List<String>> sentFrames = new ArrayList<>();
-    /** Topics Bybit refused on this socket; never sent again by this client. */
+    /** Topics Bybit refused on this socket and that are not being asked again right now. */
     private final Set<String> rejectedTopics = ConcurrentHashMap.newKeySet();
-    private static final Pattern REJECTED_TOPIC = Pattern.compile("topic:([A-Za-z0-9._-]+)");
+    private static final Pattern REJECTED_TOPIC =
+            Pattern.compile("(?:topic:|Invalid symbol\\s*:\\s*\\[)([A-Za-z0-9._-]+)");
+    /**
+     * When a refused topic is asked again, each time alone in its own frame so that a new refusal costs
+     * nothing else: a pair can be announced a moment before the socket knows it. After the last one the
+     * topic waits for the next connection.
+     */
+    private List<Duration> rejectedRetryDelays = List.of(
+            Duration.ofSeconds(5), Duration.ofSeconds(15), Duration.ofSeconds(45), Duration.ofMinutes(2),
+            Duration.ofMinutes(5), Duration.ofMinutes(5), Duration.ofMinutes(5), Duration.ofMinutes(5));
+    private final Map<String, Integer> rejectedRetries = new ConcurrentHashMap<>();
+    private ScheduledExecutorService retryExec;
+    private boolean closed;
     // Routing tables keyed by topic (e.g. "tickers.BTCUSDT", "kline.1.BTCUSDT").
     private final Map<String, Subscription<Ticker>> tickerSubs = new ConcurrentHashMap<>();
     private final Map<String, FundingSubscription> fundingSubs = new ConcurrentHashMap<>();
@@ -263,6 +276,9 @@ public class BybitStreamClient implements StreamClient {
         // split into chunks of 10 defensively — the WS accepts multiple subscribe frames.
         synchronized (sentFrames) {
             sentFrames.clear();
+            // a new socket is asked for everything again, with its own retries
+            rejectedTopics.clear();
+            rejectedRetries.clear();
             for (int i = 0; i < initial.size(); i += LIVE_CHUNK) {
                 List<String> chunk = List.copyOf(initial.subList(i, Math.min(i + LIVE_CHUNK, initial.size())));
                 sentFrames.add(chunk);
@@ -451,6 +467,7 @@ public class BybitStreamClient implements StreamClient {
             pingExec.shutdownNow();
         }
         dropQueued();
+        stopRetries();
         if (wsClient != null) {
             wsClient.close();
         }
@@ -643,6 +660,7 @@ public class BybitStreamClient implements StreamClient {
             return;
         }
         rejectedTopics.addAll(named);
+        List<String> refused = new ArrayList<>();
         int resent = 0;
         WebSocketClient ws = wsClient;
         synchronized (sentFrames) {
@@ -653,6 +671,7 @@ public class BybitStreamClient implements StreamClient {
                 }
             }
             for (List<String> frame : affected) {
+                named.stream().filter(frame::contains).forEach(refused::add);
                 sentFrames.remove(frame);
                 List<String> rest = frame.stream().filter(t -> !rejectedTopics.contains(t)).toList();
                 if (rest.isEmpty() || ws == null) continue;
@@ -663,6 +682,56 @@ public class BybitStreamClient implements StreamClient {
         }
         log.warn("Bybit {} subscribe REJECTED for {} ({}); re-subscribed the other {} topics of the frame",
                 category, named, retMsg, resent);
+        refused.forEach(this::scheduleRetry);
+    }
+
+    private synchronized void scheduleRetry(String topic) {
+        if (closed) return;
+        int attempt = rejectedRetries.merge(topic, 1, Integer::sum);
+        if (attempt > rejectedRetryDelays.size()) {
+            if (attempt == rejectedRetryDelays.size() + 1) {
+                log.warn("Bybit {} {} still refused after {} retries; it waits for the next connection",
+                        category, topic, rejectedRetryDelays.size());
+            }
+            return;
+        }
+        if (retryExec == null) {
+            retryExec = Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread t = new Thread(r, "bybit-" + category.name().toLowerCase() + "-retry");
+                t.setDaemon(true);
+                return t;
+            });
+        }
+        retryExec.schedule(() -> retryRejected(topic),
+                rejectedRetryDelays.get(attempt - 1).toMillis(), TimeUnit.MILLISECONDS);
+    }
+
+    /** Ask a refused topic again, alone. A socket that is gone needs nothing: the next one asks for it. */
+    private void retryRejected(String topic) {
+        WebSocketClient ws = wsClient;
+        if (ws == null || !ws.isOpen()) return;
+        try {
+            synchronized (sentFrames) {
+                if (!rejectedTopics.remove(topic)) return;
+                sentFrames.add(List.of(topic));
+                ws.send("{\"op\":\"subscribe\",\"args\":" + toJsonArray(List.of(topic)) + "}");
+            }
+            log.info("Bybit {} asking again for refused topic {}", category, topic);
+        } catch (RuntimeException e) {
+            log.warn("Bybit {} could not ask again for {}: {}", category, topic, e.getMessage());
+        }
+    }
+
+    private synchronized void stopRetries() {
+        closed = true;
+        if (retryExec != null) {
+            retryExec.shutdownNow();
+        }
+    }
+
+    /** Test seam: the waits between retries of a refused topic. */
+    void rejectedRetryDelays(List<Duration> delays) {
+        this.rejectedRetryDelays = List.copyOf(delays);
     }
 
     /** Remember a frame sent on the current socket, so that a refusal naming one of its topics can re-send the rest. */

@@ -29,9 +29,10 @@ to any coordinate fails `verifyPublishedRuntimeLicenses` until reviewed.
 | `com.fasterxml.jackson.core:jackson-annotations:2.18.9` | Apache-2.0 | https://github.com/FasterXML/jackson-annotations/blob/jackson-annotations-2.18.9/LICENSE |
 | `com.fasterxml.jackson.core:jackson-core:2.18.9` | Apache-2.0 plus bundled notices below | https://github.com/FasterXML/jackson-core/blob/jackson-core-2.18.9/LICENSE |
 | `com.fasterxml.jackson.core:jackson-databind:2.18.9` | Apache-2.0 | https://github.com/FasterXML/jackson-databind/blob/jackson-databind-2.18.9/LICENSE |
-| `io.nats:jnats:2.20.6` | Apache-2.0 | https://github.com/nats-io/nats.java/blob/2.20.6/LICENSE |
-| `org.bouncycastle:bcprov-lts8on:2.73.11` | Bouncy Castle License | https://www.bouncycastle.org/about/license/ |
+| `io.nats:jnats:2.26.2` | Apache-2.0 | https://github.com/nats-io/nats.java/blob/2.26.2/LICENSE |
+| `org.bouncycastle:bcprov-lts8on:2.73.12.1` | Bouncy Castle License | https://www.bouncycastle.org/about/license/ |
 | `org.java-websocket:Java-WebSocket:1.6.0` | MIT | https://github.com/TooTallNate/Java-WebSocket/blob/v1.6.0/LICENSE |
+| `org.jspecify:jspecify:1.0.0` | Apache-2.0 | https://github.com/jspecify/jspecify/blob/v1.0.0/LICENSE |
 | `org.msgpack:msgpack-core:0.9.11` | Apache-2.0 | https://github.com/msgpack/msgpack-java/blob/v0.9.11/LICENSE.txt |
 | `org.slf4j:slf4j-api:2.0.18` | MIT | https://github.com/qos-ch/slf4j/blob/v_2.0.18/LICENSE.txt |
 

@@ -1,5 +1,6 @@
 package com.qtsurfer.qtstreamx.exchange.bybit;
 
+import java.time.Duration;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.qtsurfer.qtstreamx.core.client.StreamClientConfig;
@@ -127,7 +128,65 @@ class BybitListedSymbolsAndRejectedFramesTest {
         assertThat(ws.sent).hasSize(1);
     }
 
+    @Test
+    void theSpotWordingIsRecognisedAndTheRestOfTheFrameIsResent() throws Exception {
+        FakeWs ws = new FakeWs();
+        BybitStreamClient client = connectedLinear(ws, 10);
+
+        ws.deliver(spotRejection("tickers.T3USDT"));
+
+        assertThat(ws.sent).hasSize(2);
+        assertThat(ws.sent.get(1)).doesNotContain("T3USDT").contains("T0USDT").contains("T9USDT");
+        assertThat(client.rejectedTopics()).containsExactly("tickers.T3USDT");
+    }
+
+    @Test
+    void aRefusedTopicIsAskedAgainAloneUntilTheRetriesRunOut() throws Exception {
+        FakeWs ws = new FakeWs();
+        BybitStreamClient client = connectedLinear(ws, 3);
+        client.rejectedRetryDelays(List.of(Duration.ofMillis(20), Duration.ofMillis(20)));
+
+        ws.deliver(spotRejection("tickers.T1USDT"));
+        awaitSent(ws, 3); // initial, the rest of the frame, the first retry
+        assertThat(ws.sent.get(2)).isEqualTo("{\"op\":\"subscribe\",\"args\":[\"tickers.T1USDT\"]}");
+        assertThat(client.rejectedTopics()).isEmpty();
+
+        ws.deliver(spotRejection("tickers.T1USDT"));
+        awaitSent(ws, 4); // second retry; nothing else is re-sent with it
+        assertThat(ws.sent.get(3)).isEqualTo(ws.sent.get(2));
+
+        ws.deliver(spotRejection("tickers.T1USDT"));
+        Thread.sleep(150);
+        assertThat(ws.sent).hasSize(4);
+        assertThat(client.rejectedTopics()).containsExactly("tickers.T1USDT");
+    }
+
+    @Test
+    void noRetryIsSentOnceTheClientIsClosed() throws Exception {
+        FakeWs ws = new FakeWs();
+        BybitStreamClient client = connectedLinear(ws, 3);
+        client.rejectedRetryDelays(List.of(Duration.ofMillis(100)));
+
+        ws.deliver(spotRejection("tickers.T1USDT"));
+        client.close();
+        Thread.sleep(300);
+
+        assertThat(ws.sent).hasSize(2);
+    }
+
     /* ------------------------------------------------------------- */
+
+    private static void awaitSent(FakeWs ws, int frames) throws InterruptedException {
+        for (int i = 0; i < 200 && ws.sent.size() < frames; i++) {
+            Thread.sleep(10);
+        }
+        assertThat(ws.sent).hasSize(frames);
+    }
+
+    private static String spotRejection(String topic) {
+        return "{\"success\":false,\"ret_msg\":\"Invalid symbol :[" + topic
+                + "]\",\"conn_id\":\"c\",\"op\":\"subscribe\"}";
+    }
 
     private static BybitStreamClient connectedLinear(FakeWs ws, int topics) throws Exception {
         BybitStreamClient client = BybitStreamClient.linear(config(ws));

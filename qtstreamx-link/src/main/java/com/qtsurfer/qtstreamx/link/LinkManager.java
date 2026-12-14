@@ -190,6 +190,14 @@ public final class LinkManager implements AutoCloseable {
   private ScheduledFuture<?> silenceWatchdogTask;
   private volatile boolean started;
   private volatile boolean closed;
+  /** Every link of the first pool has tried to connect: from then on an instrument can be added to one. */
+  private volatile boolean launched;
+
+  /**
+   * When each instrument added by {@link #addInstrument} was added, by {@link System#nanoTime}. Guarded by
+   * {@link #reconcileLock}.
+   */
+  private final java.util.Map<Instrument, Long> addedAhead = new java.util.HashMap<>();
 
   public LinkManager(Configuration cfg, InstrumentsCache cache) {
     this(cfg, cache, Executors.newScheduledThreadPool(2, r -> {
@@ -387,6 +395,7 @@ public final class LinkManager implements AutoCloseable {
           buckets.size());
 
       long jitterMs = cfg.interLinkStartupJitter().toMillis();
+      AtomicInteger connecting = new AtomicInteger(buckets.size());
       for (int i = 0; i < buckets.size(); i++) {
         Set<Instrument> bucket = buckets.get(i);
         Link link = buildLink(bucket);
@@ -401,7 +410,14 @@ public final class LinkManager implements AutoCloseable {
             bucket.size(),
             Link.renderInstruments(bucket));
         long delayMs = (long) i * jitterMs;
-        scheduler.schedule(() -> connectLink(link, bucket), delayMs, TimeUnit.MILLISECONDS);
+        scheduler.schedule(
+            () -> {
+              connectLink(link, bucket);
+              // Link.connect replaces the link's set, so nothing may be added to one before this.
+              if (connecting.decrementAndGet() == 0) launched = true;
+            },
+            delayMs,
+            TimeUnit.MILLISECONDS);
       }
 
       refreshTask =
@@ -497,6 +513,28 @@ public final class LinkManager implements AutoCloseable {
       for (Link l : links) all.addAll(l.instruments());
     }
     return all;
+  }
+
+  /**
+   * Subscribes an instrument now, without waiting for the next discovery refresh: for a listing learnt of
+   * elsewhere. It has to be the instrument discovery would build for the same market. The refresh keeps the last
+   * word, but not before one refresh interval has passed.
+   *
+   * <p>It may have to open a link, which waits for the connection limiter, and it waits for a refresh being applied:
+   * do not call it from a stream callback.
+   *
+   * @return true if this call subscribed it; false if it already was subscribed, if the first pool is not connected
+   *     yet (call again later, unless the first discovery brought it), or if the manager is closed
+   */
+  public boolean addInstrument(Instrument instrument) {
+    java.util.Objects.requireNonNull(instrument, "instrument");
+    synchronized (reconcileLock) {
+      if (closed || !launched || subscribedInstruments().contains(instrument)) return false;
+      addedAhead.put(instrument, System.nanoTime());
+      log.info("{}: adding {} ahead of the next refresh", cfg.exchangeKey(), instrument);
+      subscribe(instrument);
+      return true;
+    }
   }
 
   /** Count of live (connected) links. */
@@ -695,6 +733,7 @@ public final class LinkManager implements AutoCloseable {
       added.removeAll(current);
       Set<Instrument> removed = new HashSet<>(current);
       removed.removeAll(latest);
+      keepRecentlyAdded(removed);
       if (added.isEmpty() && removed.isEmpty()) return;
 
       log.info(
@@ -704,27 +743,8 @@ public final class LinkManager implements AutoCloseable {
           removed.size());
 
       for (Instrument ins : added) {
-        Link target;
-        synchronized (links) {
-          int idx = partitioner.assign(links);
-          target = idx >= 0 ? links.get(idx) : null;
-        }
-        if (target != null) {
-          try {
-            target.addInstrument(ins);
-          } catch (Exception e) {
-            log.warn("{}: failed to add {}: {}", cfg.exchangeKey(), ins, e.getMessage());
-          }
-        } else {
-          // All links full — spawn a new link to hold the overflow.
-          Set<Instrument> single = Set.of(ins);
-          Link newLink = buildLink(single);
-          synchronized (links) {
-            if (closed) return;
-            links.add(newLink);
-          }
-          connectLink(newLink, single);
-        }
+        subscribe(ins);
+        if (closed) return;
       }
 
       for (Instrument ins : removed) {
@@ -735,6 +755,43 @@ public final class LinkManager implements AutoCloseable {
 
       retireEmptyLinks();
     }
+  }
+
+  /** Puts the instrument on a link with room, opening one when they are all full. Holds {@link #reconcileLock}. */
+  private void subscribe(Instrument ins) {
+    Link target;
+    synchronized (links) {
+      int idx = partitioner.assign(links);
+      target = idx >= 0 ? links.get(idx) : null;
+    }
+    if (target != null) {
+      try {
+        target.addInstrument(ins);
+      } catch (Exception e) {
+        log.warn("{}: failed to add {}: {}", cfg.exchangeKey(), ins, e.getMessage());
+      }
+    } else {
+      // All links full — spawn a new link to hold the overflow.
+      Set<Instrument> single = Set.of(ins);
+      Link newLink = buildLink(single);
+      synchronized (links) {
+        if (closed) return;
+        links.add(newLink);
+      }
+      connectLink(newLink, single);
+    }
+  }
+
+  /**
+   * Takes out of {@code removed} what was added ahead of discovery less than one refresh interval ago: a refresh
+   * already in flight then, or an exchange list that has not caught up, would retire it just after it was added.
+   * Holds {@link #reconcileLock}.
+   */
+  private void keepRecentlyAdded(Set<Instrument> removed) {
+    long now = System.nanoTime();
+    long holdNanos = cfg.discoveryRefreshInterval().toNanos();
+    addedAhead.values().removeIf(at -> now - at >= holdNanos);
+    removed.removeAll(addedAhead.keySet());
   }
 
   /**

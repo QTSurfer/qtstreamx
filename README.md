@@ -22,7 +22,7 @@
 QTStreamX separates exchange logic, WebSocket client, codec, and transport behind small interfaces, so you pick the pieces that fit your stack and swap any of them without touching the rest.
 
 - **Normalized model** — tickers, klines, funding rates, and DEX trades as Java records with microsecond timestamps.
-- **Seven exchanges** — Binance, Bybit, OKX, Kraken, Bitget, Gate.io, and HTX, with managed connection pools, reconnect, and instrument refresh.
+- **Seven exchanges** — Binance, Bybit, OKX, Kraken, Bitget, Gate.io, and HTX, with managed connection pools, reconnect, and instrument refresh. Binance and Bybit are the operational focus; see [Status](#status).
 - **Uniswap v2/v3** — confirmed, deduplicated swaps with HTTP catch-up and active/passive provider failover, plus a read-only discovery CLI.
 - **Pick your parts** — JSON or MessagePack codecs, JDK or Java-WebSocket clients, NATS transport; each is its own module.
 - **Light by default** — `qtstreamx-core` has no heavy dependencies; the JDK WebSocket client has none at all.
@@ -32,7 +32,7 @@ QTStreamX separates exchange logic, WebSocket client, codec, and transport behin
 
 ### JitPack
 
-Add the repository and the modules you need (replace `0.1.0-rc.4` with a published tag):
+Add the repository and the modules you need (replace `X.Y.Z` with a [published release tag](https://github.com/QTSurfer/qtstreamx/releases)):
 
 ```xml
 <repositories>
@@ -45,7 +45,7 @@ Add the repository and the modules you need (replace `0.1.0-rc.4` with a publish
 <dependency>
   <groupId>com.qtsurfer.qtstreamx</groupId>
   <artifactId>qtstreamx-link</artifactId>
-  <version>0.1.0-rc.4</version>
+  <version>X.Y.Z</version>
 </dependency>
 ```
 
@@ -53,7 +53,7 @@ Add the repository and the modules you need (replace `0.1.0-rc.4` with a publish
 repositories { maven("https://jitpack.io") }
 
 dependencies {
-    implementation("com.qtsurfer.qtstreamx:qtstreamx-link:0.1.0-rc.4")
+    implementation("com.qtsurfer.qtstreamx:qtstreamx-link:X.Y.Z")
 }
 ```
 

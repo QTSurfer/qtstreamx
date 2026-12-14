@@ -156,8 +156,9 @@ class ExchangeCaptureIT {
       long deadline = System.currentTimeMillis() + WINDOW.toMillis();
       while (System.currentTimeMillis() < deadline) {
         boolean tickOk = tickers.size() >= sample.size() * TICKER_LIVENESS;
+        boolean klineOk = klines.size() >= sample.size() * KLINE_LIVENESS;
         boolean frOk = perps.isEmpty() || frates.size() >= tickers.size() * FUNDING_TRACKS_TICKER;
-        if (tickOk && frOk) break;
+        if (tickOk && klineOk && frOk) break;
         Thread.sleep(1000);
       }
     } finally {

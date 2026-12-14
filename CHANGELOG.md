@@ -6,6 +6,28 @@ All notable public QTStreamX changes are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.8.0] — 2026-12-14
+
+First release without a release-candidate suffix. The version moves from 0.1 to 0.8 to reflect how far the
+library has come; the API can still change before 1.0.
+
+### Changed
+
+- Runtime dependencies of the NATS transport: `jnats` 2.26.2 (was 2.20.6) and `bcprov-lts8on` 2.73.12.1 (was 2.73.11).
+- Build and test tooling updated (JUnit 6.1.3, Mockito 5.23.0, Gradle and GitHub actions).
+
+### Fixed
+
+- Bybit spot: a subscribe frame refused with `Invalid symbol :[topic]` is now re-sent without that topic; before,
+  its other topics got no data until the next reconnection.
+- Bybit: a refused topic is asked again, alone, with growing delays (5 s up to 5 min, eight times), so a pair
+  announced a moment before the socket knows it is still captured. Each connection starts its own count.
+
+### Added
+
+- `LinkManager.addInstrument(Instrument)`: subscribes an instrument at once, without waiting for the next discovery
+  refresh, on a link with room or on a new one. Discovery keeps the last word after one refresh interval.
+
 ## [0.1.0-rc.9] — 2026-12-03
 
 ### Fixed

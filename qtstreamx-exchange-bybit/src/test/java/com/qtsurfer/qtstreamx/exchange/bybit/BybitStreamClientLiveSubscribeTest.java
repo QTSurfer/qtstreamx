@@ -314,6 +314,31 @@ class BybitStreamClientLiveSubscribeTest {
     }
 
     @Test
+    void aPairAddedLiveAndRefusedInSpotWordingIsRetriedWithoutHoldingUpLaterAdds() throws Exception {
+        FakeWs ws = new FakeWs();
+        BybitStreamClient client = client(ws, Duration.ZERO);
+        client.rejectedRetryDelays(List.of(Duration.ofMillis(20)));
+        client.subscribeKline(BTC, "1", k -> {});
+        client.connect();
+        client.subscribeKline(ETH, "1", k -> {});
+        awaitTrue(() -> ws.sent.size() == 2);
+
+        ws.receive("{\"success\":false,\"ret_msg\":\"Invalid symbol :[kline.1.ETHUSDT]\",\"req_id\":\"live-1\","
+                + "\"op\":\"subscribe\"}");
+
+        awaitTrue(() -> ws.sent.size() == 3); // the retry: the refused topic alone, with no request id
+        assertThat(ws.sent.get(2)).isEqualTo("{\"op\":\"subscribe\",\"args\":[\"kline.1.ETHUSDT\"]}");
+        assertThat(client.liveInFlightSize()).isZero();
+
+        ws.receive("{\"success\":true,\"ret_msg\":\"subscribe\",\"op\":\"subscribe\"}");
+        client.subscribeKline(SOL, "1", k -> {});
+
+        awaitTrue(() -> ws.sent.size() == 4);
+        assertThat(MAPPER.readTree(ws.sent.get(3)).get("args")).extracting(JsonNode::asText)
+                .containsExactly("kline.1.SOLUSDT");
+    }
+
+    @Test
     void aUsdcPerpetualAddedLiveIsRequestedByItsListedSymbol() throws Exception {
         BybitInstrumentsCache.parse(
                 "{\"result\":{\"nextPageCursor\":\"\",\"list\":[{\"symbol\":\"LIVEXPERP\",\"contractType\":\"LinearPerpetual\","
